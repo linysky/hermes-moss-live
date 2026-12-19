@@ -4,8 +4,10 @@ Fail-closed everywhere: a key that is SET but blank, or a privacy-masking
 placeholder (``{{...}}``), is a refusal rather than a fall-through — a blank key
 on the handshake produces an opaque 401 mid-call.
 
-The key is read from the .env FILE, not os.environ: a terminal session may hold
-a stale or masked value, and ``{{...}}`` placeholders are skipped.
+Credentials come from Hermes' documented ``agent.secret_scope.get_secret`` API,
+never from a direct .env file read. Under multiplexing that resolves the active
+profile's scope; in a single-profile gateway the process env is the faithful
+read of that home's .env (loaded at startup).
 """
 from __future__ import annotations
 
@@ -56,37 +58,22 @@ def _home() -> Path:
     return Path.home() / ".hermes"
 
 
-def _dotenv_paths() -> list[Path]:
-    """Candidate .env files, in priority order. The HERMES_HOME one is authoritative."""
-    home = _home()
-    out = [home / ".env"]
-    # The stray %USERPROFILE%\.hermes\.env is a last resort; Desktop does not read it.
-    stray = Path.home() / ".hermes" / ".env"
-    if stray not in out:
-        out.append(stray)
-    return out
+def _lookup(name: str) -> str | None:
+    """Read a credential through Hermes' documented secret scope (catalog rule 11).
 
-
-def _read_dotenv(name: str) -> str | None:
-    """Read `name` from the first .env FILE that declares it. Never os.environ.
-
-    A terminal's os.environ may hold a stale or masked value, so prefer the file.
+    ``get_secret`` honours the active profile under multiplexing; its unscoped
+    path raises ``UnscopedSecretError``, and only there is the process env a
+    faithful read of this profile's own .env (single-profile deployments inject
+    credentials via the process env). Never read a .env file directly.
     """
-    for path in _dotenv_paths():
-        try:
-            text = path.read_text(encoding="utf-8-sig")
-        except (OSError, UnicodeError):
-            continue
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or "=" not in stripped:
-                continue
-            key, _, raw = stripped.partition("=")
-            if key.strip() != name:
-                continue
-            value = raw.strip().strip('"').strip("'").strip()
-            return value
-    return None
+    try:
+        from agent.secret_scope import UnscopedSecretError, get_secret
+    except ImportError:
+        return os.environ.get(name)
+    try:
+        return get_secret(name)
+    except UnscopedSecretError:
+        return os.environ.get(name)
 
 
 def _usable(value: str | None) -> bool:
@@ -98,16 +85,13 @@ def _usable(value: str | None) -> bool:
 
 
 def resolve_key() -> str:
-    """Fail-closed key read. Order: .env file → os.environ (both placeholder-filtered)."""
-    raw = _read_dotenv(KEY_NAME)
+    """Fail-closed key read through Hermes' secret scope (placeholder-filtered)."""
+    raw = _lookup(KEY_NAME)
     if _usable(raw):
         return raw.strip()
-    env = os.environ.get(KEY_NAME)
-    if _usable(env):
-        return env.strip()
-    if raw is not None or (env is not None and env.strip()):
+    if raw is not None and raw.strip():
         raise ConfigError(f"{KEY_NAME} is set but empty or a placeholder — set a real key")
-    raise ConfigError(f"no MOSS key for Live: set {KEY_NAME} in {_home() / '.env'}")
+    raise ConfigError(f"no MOSS key for Live: set {KEY_NAME} in the Hermes home .env")
 
 
 def model() -> str:

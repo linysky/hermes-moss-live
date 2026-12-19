@@ -48,14 +48,11 @@ class LaneUnavailable(RuntimeError):
 
 
 def _read_key(name: str) -> str | None:
-    """Placeholder-filtering secret read (same rule as config for the MOSS key)."""
-    from .config import _read_dotenv, _usable
-    raw = _read_dotenv(name)
+    """Placeholder-filtering secret read through Hermes' secret scope."""
+    from .config import _lookup, _usable
+    raw = _lookup(name)
     if _usable(raw):
         return raw.strip()
-    env = os.environ.get(name)
-    if _usable(env):
-        return env.strip()
     return None
 
 

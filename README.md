@@ -81,9 +81,10 @@ profile that should serve calls. Delegated runs additionally need that profile's
 
 ## Configuration
 
-Every value is read from the environment of the profile serving the call. A variable that is
-**set but blank** (or is a privacy-placeholder value) is a refusal, never a silent fall-through.
-Put them next to the key in the same home's `.env`.
+Every value is read from the environment of the profile serving the call. Credentials are
+resolved through Hermes' documented `agent.secret_scope.get_secret` API — the plugin never reads
+a `.env` file directly. A variable that is **set but blank** (or is a privacy-placeholder value)
+is a refusal, never a silent fall-through. Put them next to the key in the same home's `.env`.
 
 | Key | Default | What it does |
 |---|---|---|
