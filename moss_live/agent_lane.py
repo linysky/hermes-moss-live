@@ -11,6 +11,7 @@ Aligned with hermes-gemini-live's agent_lane architecture (2026-12-19):
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -23,6 +24,8 @@ from urllib.parse import quote
 import httpx
 
 from . import config
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_API_SERVER_URL = "http://127.0.0.1:8642"
 RUNS_PATH = "/v1/runs"
@@ -40,6 +43,8 @@ STATUS_ERROR = "error"
 MAX_SPEAKABLE_CHARS = 2000
 POLL_BACKOFF_S = (1.0, 2.0, 4.0)
 MAX_RUN_SECONDS = 900.0
+PROGRESS_AFTER_S = 120.0
+IN_PROGRESS_LINE = "收到，正在处理"
 NEEDS_CONFIRM_LINE = "任务需要你确认，请在桌面端查看"
 TIMED_OUT_LINE = "Hermes 还在处理，稍后会在桌面端给出结果"
 
@@ -132,6 +137,12 @@ def probe(session_key: str | None = None, profile: str | None = None) -> tuple[s
         return STATUS_UNAUTHORIZED, f"api_server refused the lane ({r.status_code})"
     if r.status_code // 100 != 2:
         return STATUS_ERROR, f"api_server answered {r.status_code}"
+    try:
+        features = r.json().get("features") or {}
+    except (ValueError, AttributeError):
+        return STATUS_ERROR, "api_server returned a non-JSON capability list"
+    if not features.get("run_submission"):
+        return STATUS_ERROR, "this api_server does not allow run submission"
     return STATUS_OK, ""
 
 
@@ -169,6 +180,19 @@ def fetch(run_id: str, session_key: str | None = None,
     return payload
 
 
+def stop(run_id: str, session_key: str | None = None,
+         profile: str | None = None) -> dict:
+    """POST /v1/runs/{run_id}/stop — stop a run we submitted (same session key)."""
+    url = f"{base_url(profile)}{RUNS_PATH}/{run_id}/stop"
+    try:
+        r = httpx.post(url, json={}, headers=headers(session_key, profile), timeout=30.0)
+    except httpx.HTTPError as exc:
+        raise LaneUnavailable(f"couldn't reach Hermes api server ({type(exc).__name__})") from exc
+    if r.status_code // 100 != 2:
+        raise LaneUnavailable(f"api server refused to stop that run ({r.status_code})")
+    return {}
+
+
 def speakable(text: str) -> str:
     """Prose the model can read aloud: no markdown furniture, no bare paths, no code."""
     if not text:
@@ -178,18 +202,24 @@ def speakable(text: str) -> str:
     body = re.sub(r"`([^`]*)`", r"\1", body)
     body = re.sub(r"^#{1,6}\s*", "", body, flags=re.M)
     body = re.sub(r"[*_]{1,3}", "", body)
-    body = re.sub(r"[A-Za-z]:\\\\[^\s]+", "a file path", body)
-    body = re.sub(r"(?<!\w)(?:/[\w.-]){2,}/", "a file path", body)
+    body = re.sub(r"[A-Za-z]:\\[^\s]+", "a file path", body)
+    body = re.sub(r"(?<!\w)(?:/[\w.-]+){2,}", "a file path", body)
     body = re.sub(r"\s+", " ", body)
     return body.strip()[:MAX_SPEAKABLE_CHARS]
 
 
 def await_result(run_id: str, session_key: str | None = None,
                  deadline_seconds: float = MAX_RUN_SECONDS,
-                 profile: str | None = None) -> tuple[str, str]:
-    """Poll to a terminal status. Blocking — call it only from a worker thread."""
+                 profile: str | None = None,
+                 on_progress=None) -> tuple[str, str]:
+    """Poll to a terminal status. Blocking — call it only from a worker thread.
+
+    ``on_progress()`` fires at most once, after PROGRESS_AFTER_S, for a run that is
+    still working (the old 120s in_progress note).
+    """
     started = time.monotonic()
     attempt = 0
+    progress_sent = False
     while True:
         row = fetch(run_id, session_key=session_key, profile=profile)
         state = str(row.get("status") or "")
@@ -203,6 +233,13 @@ def await_result(run_id: str, session_key: str | None = None,
             return "needs_confirm", NEEDS_CONFIRM_LINE
         if time.monotonic() - started > deadline_seconds:
             return "timed_out", TIMED_OUT_LINE
+        if (on_progress is not None and not progress_sent
+                and time.monotonic() - started >= PROGRESS_AFTER_S):
+            progress_sent = True
+            try:
+                on_progress()
+            except Exception:
+                pass
         time.sleep(POLL_BACKOFF_S[min(attempt, len(POLL_BACKOFF_S) - 1)])
         attempt += 1
 
@@ -250,25 +287,23 @@ class RunBook:
             if result:
                 task["result"] = result[:MAX_SPEAKABLE_CHARS]
 
+    def has(self, task_id: str) -> bool:
+        with self._lock:
+            return task_id in self._tasks
+
+    def state(self, task_id: str) -> str:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            return task["state"] if task else ""
+
     def pending(self) -> list[str]:
         with self._lock:
             return sorted(tid for tid, task in self._tasks.items()
-                          if task["state"] in ("running", "needs_input"))
-
-    def board(self) -> str:
-        with self._lock:
-            rows = list(self._tasks.values())
-        if not rows:
-            return "No tasks have been started in this call."
-        return "\n".join(
-            f"#{t['id']} [{t['state']}] {t['prompt']}"
-            + (f" — {t['result'][:200]}" if t["state"] == "completed" and t["result"] else "")
-            for t in rows)
-
+                          if task["state"] in ("running", "needs_input", "needs_confirm"))
 
 def start_delegation(objective: str, purpose: str = "", context: str = "",
                      session_key: str | None = None, profile: str | None = None,
-                     on_finished=None, book: RunBook | None = None,
+                     on_finished=None, on_progress=None, book: RunBook | None = None,
                      task_id: str | None = None) -> str:
     """Hand a delegation to the pool and return its task id immediately.
 
@@ -285,14 +320,27 @@ def start_delegation(objective: str, purpose: str = "", context: str = "",
             run_id = submit(prompt, session_key=session_key, profile=profile)
             if book is not None:
                 book.attach_run(task_id, run_id)
-            return await_result(run_id, session_key=session_key, profile=profile)
+                if book.state(task_id) == "cancelled":
+                    try:
+                        stop(run_id, session_key=session_key, profile=profile)
+                    except LaneUnavailable:
+                        pass
+                    return "cancelled", ""
+            prog = (lambda: on_progress(task_id)) if on_progress is not None else None
+            return await_result(run_id, session_key=session_key, profile=profile,
+                                on_progress=prog)
         except LaneUnavailable as exc:
             return "failed", speakable(str(exc))
 
     future = _POOL.submit(worker)
 
     def deliver() -> None:
-        state, text = future.result()
+        try:
+            state, text = future.result()
+        except Exception as exc:
+            logger.warning("moss-live: delegation %s worker raised %s",
+                           task_id, type(exc).__name__)
+            state, text = "failed", speakable(f"Hermes 处理失败：{type(exc).__name__}")
         if book is not None:
             book.set_state(task_id, state, result=text)
         if on_finished is not None:

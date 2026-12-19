@@ -12,7 +12,6 @@ read of that home's .env (loaded at startup).
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 ENV_PREFIX = "MOSS_LIVE_"
 KEY_NAME = "MOSS_API_KEY"
@@ -47,17 +46,6 @@ DEFAULT_INSTRUCTIONS = (
 
 class ConfigError(RuntimeError):
     """A configuration refusal, worded to be shown as-is (never contains key material)."""
-
-
-def _home() -> Path:
-    """HERMES_HOME — the directory gateway actually reads config/.env from."""
-    override = (os.environ.get("HERMES_HOME") or "").strip()
-    if override:
-        return Path(override)
-    local = (os.environ.get("LOCALAPPDATA") or "").strip()
-    if local:
-        return Path(local) / "hermes"
-    return Path.home() / ".hermes"
 
 
 def _lookup(name: str) -> str | None:

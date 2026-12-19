@@ -320,9 +320,16 @@ def _make_finisher(notes: NoteQueue, browser: Any, loop: asyncio.AbstractEventLo
     """A worker-thread callback that queues a finished result for the next quiet gap."""
     def on_finished(task_id: str, state: str, text: str) -> None:
         async def deliver() -> None:
-            cstatus = "completed" if state == "completed" else "failed"
-            notes.push(_commentary(task_id, text, cstatus),
-                       urgent=(state == "needs_confirm"))
+            # A task MOSS already cancelled has no one waiting for its result.
+            if state != "cancelled":
+                if state == "completed":
+                    cstatus = "completed"
+                elif state == "needs_confirm":
+                    cstatus = "in_progress"
+                else:
+                    cstatus = "failed"
+                notes.push(_commentary(task_id, text, cstatus),
+                           urgent=(state == "needs_confirm"))
             try:
                 await browser.send_text(_dump({"type": "delegation",
                                                "count": len(book.pending())}))
@@ -333,6 +340,21 @@ def _make_finisher(notes: NoteQueue, browser: Any, loop: asyncio.AbstractEventLo
         _hand_off(deliver(), loop, task_id, "finished")
 
     return on_finished
+
+
+def _make_progress(notes: NoteQueue, loop: asyncio.AbstractEventLoop,
+                   book: agent_lane.RunBook):
+    """A worker-thread callback that queues the 120s in-progress note once."""
+    def on_progress(task_id: str) -> None:
+        async def deliver() -> None:
+            if book.state(task_id) == "cancelled":
+                return
+            notes.push(_commentary(task_id, agent_lane.IN_PROGRESS_LINE, "in_progress"))
+            await _release(notes, task_id, "in progress")
+
+        _hand_off(deliver(), loop, task_id, "in progress")
+
+    return on_progress
 
 
 async def _start_delegation(frame: dict, browser: Any, session_key: str | None,
@@ -351,12 +373,13 @@ async def _start_delegation(frame: dict, browser: Any, session_key: str | None,
                         if isinstance(c, dict))
     logger.info("moss-live: delegation.created id=%s objective=%s purpose=%s",
                 did, objective[:80], purpose)
-    if not did:
+    if not did or book.has(did):
         return
     agent_lane.start_delegation(
         objective, purpose, context,
         session_key=session_key, profile=profile,
         on_finished=_make_finisher(notes, browser, loop, book),
+        on_progress=_make_progress(notes, loop, book),
         book=book, task_id=did)
     await browser.send_text(_dump({"type": "delegation", "count": len(book.pending())}))
 
@@ -441,6 +464,18 @@ async def _moss_to_browser(browser: Any, moss: MossSession, done: asyncio.Event,
         elif action == "session.delegation.cancelled":
             did = str((data.get("delegation") or {}).get("id") or "")
             logger.info("moss-live: delegation cancelled %s", did)
+            if did:
+                book.set_state(did, "cancelled")
+                run_id = book.run_id(did)
+                if run_id:
+                    try:
+                        await asyncio.to_thread(agent_lane.stop, run_id,
+                                                session_key, profile)
+                    except Exception as exc:
+                        logger.info("moss-live: stop %s failed: %s",
+                                    did, type(exc).__name__)
+                await browser.send_text(_dump({"type": "delegation",
+                                               "count": len(book.pending())}))
         elif action == "session.closed":
             moss.usage = data.get("usage") or {}
             await browser.send_text(_dump({"type": "usage", "usage": moss.usage}))
