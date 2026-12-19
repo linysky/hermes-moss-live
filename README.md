@@ -126,6 +126,11 @@ task to the Hermes api server (`POST /v1/runs`), polls it to a terminal status, 
 speakable result back with `session.commentary.append` (`status` in_progress/completed/failed,
 `event_id` deduped, content <= 2000 characters).
 
+A finished result is queued, not sent as a one-shot reply: notes wait for a quiet gap in the
+model's speech (~1s of silence), go out one at a time, and a note the socket fails to take is
+put back at the head of the queue. A call that ends with results still queued logs how many
+were left rather than dropping them silently. The pool worker never blocks the audio loop.
+
 There is **no keyword** — delegation is a model decision steered by the instruction. Phrases
 that trigger it include "let Hermes check…", "ask Hermes", "look this up for me". Jobs needing
 approval are never auto-approved; the lane answers with a "please check the Desktop" line and

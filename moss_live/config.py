@@ -39,7 +39,9 @@ DEFAULT_INSTRUCTIONS = (
     "「帮我查一下」「帮我看看」「你跟他们说…」) — you MUST hand the work to Hermes through "
     "client delegation: never guess, never do it yourself, and never say you cannot reach "
     "Hermes (you always can). When a delegation is running, say in one brief sentence that "
-    "you are on it, then stop talking and wait for the result."
+    "you are on it, then stop talking and wait for the result. Write the delegation's "
+    "objective as the concrete thing to do itself — never as a meta-instruction like "
+    "\"ask Hermes to…\" or \"have the backend…\"."
 )
 
 

@@ -83,10 +83,11 @@ def _profile_of(ws: WebSocket) -> str:
 async def status(profile: str = "") -> dict:
     """Readiness for the panel. Key material is never reported, only presence."""
     payload = config.status_dict()
+    serving = config.serving_profile()
     payload["lane"] = {
-        "configured": bool(agent_lane.key()),
-        "url": agent_lane.base_url(),
-        "profile": config.serving_profile() or "default",
+        "configured": bool(agent_lane.key(serving)),
+        "url": agent_lane.base_url(serving),
+        "profile": serving or "default",
     }
     logger.info("moss-live: /status profile=%s ok=%s model=%s lane=%s detail=%r",
                 profile or "-", payload["ok"], payload["model"],

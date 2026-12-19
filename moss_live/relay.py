@@ -24,6 +24,7 @@ import json
 import logging
 import time
 import uuid
+from collections import deque
 from typing import Any
 
 from . import agent_lane, config
@@ -32,6 +33,12 @@ logger = logging.getLogger(__name__)
 
 MAX_BROWSER_FRAME_BYTES = 256 * 1024
 MAX_UPLOAD_BYTES = 640 * 2  # 20 ms @ 16 kHz mono s16le = 640 B
+
+#: How long the model must have been silent before a commentary note reaches it.
+QUIET_BEFORE_NOTE_S = 1.0
+#: How long a released note blocks the next one when the model never speaks in
+#: response to it — the escape hatch so one ignored note cannot jam the queue forever.
+NOTE_RESPONSE_TIMEOUT_S = 15.0
 
 
 def _dump(frame: dict) -> str:
@@ -81,6 +88,10 @@ class MossSession:
 
     async def send_action(self, action: str, **fields: Any) -> None:
         frame = {"action": action, **fields}
+        await self.ws.send(_dump(frame))
+
+    async def send_frame(self, frame: dict) -> None:
+        """Send a pre-built action frame (used by the NoteQueue)."""
         await self.ws.send(_dump(frame))
 
     async def send_audio(self, pcm: bytes) -> None:
@@ -220,17 +231,115 @@ async def _browser_to_moss(browser: Any, moss: MossSession, done: asyncio.Event)
             return
 
 
-def _commentary(moss: MossSession, delegation_id: str, content: str,
-                status: str = "completed") -> dict:
+def _commentary(delegation_id: str, content: str, status: str = "completed") -> dict:
     """Build a session.commentary.append action (official field names)."""
     return {"action": "session.commentary.append", "content": content[:2000],
             "delegation_id": delegation_id or None,
             "event_id": str(uuid.uuid4()), "status": status}
 
 
-async def _handle_delegation(frame: dict, moss: MossSession, browser: Any,
-                             session_key: str | None, tasks: set) -> None:
-    """session.delegation.created -> Hermes /v1/runs -> commentary.append chain."""
+class NoteQueue:
+    """Commentary notes, released one at a time in the gaps between the model's speech.
+
+    Two tiers, FIFO within each: an urgent note (a task waiting for confirmation) goes
+    ahead of finished-task results. One at a time: several delegations can finish during
+    one long answer, and handing the model every note at once turns the report into
+    noise it answers once, partially. So a released note also arms an in-flight wait —
+    the next note is held until the model has actually spoken in response to this one
+    (any audio frame after the send), or NOTE_RESPONSE_TIMEOUT_S passes.
+    """
+
+    def __init__(self, moss: "MossSession", clock=None) -> None:
+        self._moss = moss
+        self._clock = clock or time.monotonic
+        self._notes: deque[dict] = deque()
+        self._urgent: deque[dict] = deque()
+        self._spoken_at = 0.0
+        self._sent_at = 0.0
+        # Serialised releases: several finishers land on the same tick.
+        self._lock = asyncio.Lock()
+
+    def speaking(self) -> None:
+        """Stamp the model as busy; called for every audio frame forwarded."""
+        self._spoken_at = self._clock()
+        if self._sent_at and self._spoken_at > self._sent_at:
+            # Speech after a note went out is the model answering that note.
+            self._sent_at = 0.0
+
+    def push(self, frame: dict, *, urgent: bool = False) -> None:
+        (self._urgent if urgent else self._notes).append(frame)
+
+    def waiting(self) -> int:
+        return len(self._urgent) + len(self._notes)
+
+    async def release_quietly(self) -> bool:
+        """Send one note if the model has stopped speaking. True when it did.
+
+        The note is reserved (popped) before the send and put back at the head of its
+        tier if the send fails, so a socket that dies mid-delivery must not eat the
+        result — the pump tries again on its next wake-up.
+        """
+        async with self._lock:
+            now = self._clock()
+            if self._sent_at and now - self._sent_at < NOTE_RESPONSE_TIMEOUT_S:
+                return False
+            if now - self._spoken_at < QUIET_BEFORE_NOTE_S:
+                return False
+            source = self._urgent or self._notes
+            if not source:
+                return False
+            frame = source.popleft()
+            try:
+                await self._moss.send_frame(frame)
+            except BaseException:
+                source.appendleft(frame)
+                raise
+            self._sent_at = self._clock()
+            return True
+
+
+def _hand_off(coro, loop: asyncio.AbstractEventLoop, task_id: str, why: str) -> None:
+    try:
+        asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError:
+        # The loop is gone: the call ended while Hermes was still working.
+        logger.info("moss-live: task %s %s after its call closed", task_id, why)
+
+
+async def _release(notes: NoteQueue, task_id: str, why: str) -> None:
+    """Try to speak a note straight away if the model happens to be quiet."""
+    try:
+        await notes.release_quietly()
+    except Exception as exc:
+        logger.info("moss-live: task %s %s but the call is closing (%s)",
+                    task_id, why, type(exc).__name__)
+
+
+def _make_finisher(notes: NoteQueue, browser: Any, loop: asyncio.AbstractEventLoop,
+                   book: agent_lane.RunBook):
+    """A worker-thread callback that queues a finished result for the next quiet gap."""
+    def on_finished(task_id: str, state: str, text: str) -> None:
+        async def deliver() -> None:
+            cstatus = "completed" if state == "completed" else "failed"
+            notes.push(_commentary(task_id, text, cstatus),
+                       urgent=(state == "needs_confirm"))
+            try:
+                await browser.send_text(_dump({"type": "delegation",
+                                               "count": len(book.pending())}))
+            except Exception:
+                pass
+            await _release(notes, task_id, "finished")
+
+        _hand_off(deliver(), loop, task_id, "finished")
+
+    return on_finished
+
+
+async def _start_delegation(frame: dict, browser: Any, session_key: str | None,
+                            profile: str | None, notes: NoteQueue,
+                            book: agent_lane.RunBook,
+                            loop: asyncio.AbstractEventLoop) -> None:
+    """session.delegation.created → non-blocking pool work; result returns via NoteQueue."""
     data = frame.get("data") or {}
     delegation = data.get("delegation") or {}
     did = str(delegation.get("id") or "")
@@ -242,41 +351,31 @@ async def _handle_delegation(frame: dict, moss: MossSession, browser: Any,
                         if isinstance(c, dict))
     logger.info("moss-live: delegation.created id=%s objective=%s purpose=%s",
                 did, objective[:80], purpose)
-    tasks.add(did)
-    await browser.send_text(_dump({"type": "delegation", "count": len(tasks)}))
-
-    loop = asyncio.get_running_loop()
-
-    def on_in_progress(run_id: str, line: str):
-        loop.call_soon_threadsafe(
-            lambda: asyncio.create_task(_send_commentary(moss, did, line, "in_progress")))
-
-    def on_needs_input(run_id: str):
-        pass  # await_result already returns the fixed "ask the owner" line
-
-    status, text = await asyncio.to_thread(
-        agent_lane.run_delegation, objective, purpose, context, session_key,
-        on_in_progress, on_needs_input)
-    await _send_commentary(moss, did, text,
-                           "completed" if status == "completed" else "failed")
-    tasks.discard(did)
-    await browser.send_text(_dump({"type": "delegation", "count": len(tasks)}))
-    logger.info("moss-live: delegation %s -> %s (%d chars)", did, status, len(text))
-
-
-async def _send_commentary(moss: MossSession, did: str, text: str, status: str) -> None:
-    try:
-        await moss.ws.send(_dump(_commentary(moss, did, text, status)))
-    except Exception as exc:
-        logger.warning("moss-live: commentary.append failed: %s", type(exc).__name__)
+    if not did:
+        return
+    agent_lane.start_delegation(
+        objective, purpose, context,
+        session_key=session_key, profile=profile,
+        on_finished=_make_finisher(notes, browser, loop, book),
+        book=book, task_id=did)
+    await browser.send_text(_dump({"type": "delegation", "count": len(book.pending())}))
 
 
 async def _moss_to_browser(browser: Any, moss: MossSession, done: asyncio.Event,
-                           session_key: str | None, tasks: set) -> None:
+                           session_key: str | None, profile: str | None,
+                           notes: NoteQueue, book: agent_lane.RunBook) -> None:
     """MOSS events/binary -> browser frames; maintain playback-ack state machine."""
+    loop = asyncio.get_running_loop()
     while True:
-        kind, frame = await moss.recv()
+        # Wake up at least every QUIET_BEFORE_NOTE_S so a queued result can be
+        # released in the gap once the model stops talking.
+        try:
+            kind, frame = await asyncio.wait_for(moss.recv(), timeout=QUIET_BEFORE_NOTE_S)
+        except asyncio.TimeoutError:
+            await notes.release_quietly()
+            continue
         if kind == "audio":
+            notes.speaking()
             # Pair with the most recent response.audio.context (Verified ordering).
             ctx = moss.pending_context or {}
             moss.pending_context = None
@@ -338,9 +437,7 @@ async def _moss_to_browser(browser: Any, moss: MossSession, done: asyncio.Event,
         elif action == "response.ended":
             await browser.send_text(_dump({"type": "state", "state": "listening"}))
         elif action == "session.delegation.created":
-            t = asyncio.create_task(_handle_delegation(frame, moss, browser, session_key, tasks))
-            tasks.add(t)  # type: ignore[arg-type]
-            t.add_done_callback(tasks.discard)
+            await _start_delegation(frame, browser, session_key, profile, notes, book, loop)
         elif action == "session.delegation.cancelled":
             did = str((data.get("delegation") or {}).get("id") or "")
             logger.info("moss-live: delegation cancelled %s", did)
@@ -359,24 +456,30 @@ async def _moss_to_browser(browser: Any, moss: MossSession, done: asyncio.Event,
         # Unknown frames are dropped: the renderer's vocabulary is closed.
 
 
-async def run_relay(browser: Any, session_key: str | None = None) -> None:
+async def run_relay(browser: Any, session_key: str | None = None,
+                    profile: str | None = None) -> None:
     """Own the whole call. The caller has already accepted the upgrade.
 
     Same shape as hermes-gemini-live: one browser socket owns one upstream
     session; there is no process-wide call lock (a hang-up releases everything
     before its socket closes, so a quick redial never hits "already running").
     """
+    # The serving home decides the profile — an unprefixed run resumes in the
+    # default profile's store, so delegated work must land in the right memory.
+    profile = profile or config.serving_profile()
     # Probe the delegation lane off the audio loop (network round trip).
-    lane_status, lane_detail = await asyncio.to_thread(agent_lane.probe, session_key)
+    lane_status, lane_detail = await asyncio.to_thread(agent_lane.probe, session_key, profile)
     if lane_status != agent_lane.STATUS_OK:
         logger.warning("moss-live: agent lane unavailable (%s: %s)", lane_status, lane_detail)
     moss = await _open_and_attach(browser)
     if moss is None:
         return
     done = asyncio.Event()
-    tasks: set = set()
+    book = agent_lane.RunBook()
+    notes = NoteQueue(moss)
     up = asyncio.create_task(_browser_to_moss(browser, moss, done))
-    down = asyncio.create_task(_moss_to_browser(browser, moss, done, session_key, tasks))
+    down = asyncio.create_task(_moss_to_browser(browser, moss, done, session_key, profile,
+                                                notes, book))
     try:
         # End when either pump ends, or when session.close produced session.closed.
         stopper = asyncio.create_task(done.wait())
@@ -412,5 +515,12 @@ async def run_relay(browser: Any, session_key: str | None = None) -> None:
                         break
             except Exception:
                 pass
+        if notes.waiting():
+            # Queued and never spoken: the result is real, the user simply hung up first.
+            logger.info("moss-live: call ended with %d result(s) still queued", notes.waiting())
+        pending_delegations = book.pending()
+        if pending_delegations:
+            logger.info("moss-live: call ended with %d delegation(s) still running: %s",
+                        len(pending_delegations), ",".join(pending_delegations))
         await moss.close()
         logger.info("moss-live: call ended")
