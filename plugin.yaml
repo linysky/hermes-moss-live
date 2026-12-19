@@ -1,0 +1,25 @@
+name: moss-live
+version: 0.1.0
+manifest_version: 1
+kind: standalone
+description: "Full-duplex MOSS-Live 1.1 voice inside Hermes Desktop: audio relays through the
+  backend so the key never reaches the renderer, and client delegation hands real work
+  to the Hermes api_server while you keep talking."
+author: "thinkbear"
+license: MIT
+tags: ["voice", "moss", "moss-live", "live", "desktop", "speech", "delegation"]
+
+# Declared so `hermes plugins install` prompts for the key and writes it to the home's
+# .env. This is a prompt, not a load gate — config.py fails closed if the key is missing.
+requires_env:
+  - name: MOSS_API_KEY
+    description: "MOSS-Live API key (platform.moss.cn); sent only in the WS handshake header"
+    url: "https://platform.moss.cn"
+    secret: true
+requires_hermes: ">=0.23.0"
+provides_tools: []
+provides_hooks: []
+
+# Deliberately no python_dependencies / pyproject.toml: websockets, fastapi and httpx
+# already ship in the runtime venv. A member-less package stays out of the uv workspace,
+# which lets one install be enabled across profiles without a workspace-name clash.

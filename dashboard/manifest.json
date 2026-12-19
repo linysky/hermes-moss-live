@@ -1,0 +1,9 @@
+{
+  "name": "moss-live",
+  "label": "MOSS Live",
+  "description": "Full-duplex MOSS-Live 1.1 voice for Desktop: audio relays through the backend so the API key never reaches the client, and client delegation hands real work to Hermes.",
+  "icon": "Mic",
+  "version": "0.1.0",
+  "tab": { "path": "/moss-live", "hidden": true },
+  "api": "plugin_api.py"
+}
