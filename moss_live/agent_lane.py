@@ -19,6 +19,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from urllib.parse import quote
 
 import httpx
@@ -332,7 +333,11 @@ def start_delegation(objective: str, purpose: str = "", context: str = "",
         except LaneUnavailable as exc:
             return "failed", speakable(str(exc))
 
-    future = _POOL.submit(worker)
+    # contextvars (the active profile's secret scope) do NOT cross a thread
+    # boundary on their own. Capture the caller's context and run the worker in
+    # it so key()/headers() read THIS call's scope, not a bare os.environ.
+    worker_ctx = copy_context()
+    future = _POOL.submit(worker_ctx.run, worker)
 
     def deliver() -> None:
         try:

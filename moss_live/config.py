@@ -62,8 +62,15 @@ def _lookup(name: str) -> str | None:
         return os.environ.get(name)
     try:
         return get_secret(name)
-    except UnscopedSecretError:
-        return os.environ.get(name)
+    except UnscopedSecretError as exc:
+        # Fail closed: under multiplexing, get_secret raises precisely because
+        # reading os.environ here would pick up ANOTHER profile's key. Falling
+        # back would defeat the scope guard (catalog Rule 11). Single-profile
+        # installs never raise here — get_secret reads os.environ itself.
+        raise ConfigError(
+            f"{name} is unreadable: no profile secret scope on a multiplexed gateway; "
+            "restart the gateway. Nothing was read from the process environment."
+        ) from exc
 
 
 def _usable(value: str | None) -> bool:

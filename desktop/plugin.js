@@ -333,9 +333,26 @@ function stop () {
   window.setTimeout(() => { if (call.hangingUp) tearDown('') }, 4000)
 }
 
+// UI copy: follow the host language, English fallback (catalog review: no Chinese-only controls).
+const uiText = (() => {
+  const zh = /^zh/i.test((typeof navigator !== 'undefined' && (navigator.language || '')) || '')
+  return {
+    connecting: zh ? '连接中' : 'Connecting',
+    listening: zh ? '聆听中' : 'Listening',
+    thinking: zh ? '思考中' : 'Thinking',
+    speaking: zh ? '说话中' : 'Speaking',
+    working: zh ? 'Hermes 工作中' : 'Hermes working',
+    workingN: (n) => zh ? `Hermes 工作中 (${n})` : `Hermes working (${n})`,
+    title: zh ? 'MOSS Live 1.1 实时语音' : 'MOSS Live 1.1 realtime voice',
+    ariaLive: zh ? '挂断 MOSS Live' : 'End MOSS Live call',
+    ariaIdle: zh ? '开始 MOSS Live 语音' : 'Start MOSS Live call',
+    usage: (s) => zh ? `通话结束 · 音频 ${s}s` : `Call ended · audio ${s}s`
+  }
+})()
+
 const STATE_LABEL = {
-  idle: 'MOSS Live', connecting: '连接中', listening: '聆听中',
-  thinking: '思考中', speaking: '说话中', working: 'Hermes 工作中'
+  idle: 'MOSS Live', connecting: uiText.connecting, listening: uiText.listening,
+  thinking: uiText.thinking, speaking: uiText.speaking, working: uiText.working
 }
 
 function TalkControl () {
@@ -347,13 +364,13 @@ function TalkControl () {
   }, [])
   const live = call.state !== 'idle'
   const label = call.delegations > 0
-    ? `Hermes 工作中 (${call.delegations})`
+    ? uiText.workingN(call.delegations)
     : (STATE_LABEL[call.state] || call.state)
   return h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
     h('button', {
       type: 'button',
-      title: 'MOSS Live 1.1 实时语音',
-      'aria-label': live ? '挂断 MOSS Live' : '开始 MOSS Live 语音',
+      title: uiText.title,
+      'aria-label': live ? uiText.ariaLive : uiText.ariaIdle,
       onClick: live ? stop : start,
       style: {
         display: 'inline-flex', alignItems: 'center', gap: 6,
@@ -369,7 +386,7 @@ function TalkControl () {
           overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
           call.detail ? call.detail
             : call.usage
-              ? `通话结束 · 音频 ${Math.round((call.usage.audio_duration_ms || 0) / 1000)}s`
+              ? uiText.usage(Math.round((call.usage.audio_duration_ms || 0) / 1000))
               : (call.outText || call.inText))
       : null)
 }

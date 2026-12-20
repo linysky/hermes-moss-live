@@ -74,7 +74,7 @@ profile that should serve calls. Delegated runs additionally need that profile's
 | | |
 |---|---|
 | **Composer control** | One row in the composer's action area: tap to start, tap again to hang up. States: `Listening` · `Thinking` · `Speaking` · `Hermes working · N`, plus the final audio duration. |
-| **Live transcript** | Your speech and the model's reply show under the button as text, so a call is readable at a glance. |
+| **Live transcript** | Your speech and the model's reply show under the button as text, so a call is readable at a glance. Transcripts are displayed in the UI only — the plugin does not write audio or transcripts to disk. |
 | **Real work, delegated** | The model hands current/local tasks to Hermes over the api server and reads the result aloud when it lands. Jobs that need approval do not block the call. |
 | **Key stays behind** | Audio relays through the backend; the renderer never sees the credential. |
 | **Survives your own clicking** | The call lives outside the React component's lifecycle, so opening a session or switching panes mid-sentence does not end it. |
@@ -129,7 +129,7 @@ speakable result back with `session.commentary.append` (`status` in_progress/com
 A finished result is queued, not sent as a one-shot reply: notes wait for a quiet gap in the
 model's speech (~1s of silence), go out one at a time, and a note the socket fails to take is
 put back at the head of the queue. A call that ends with results still queued logs how many
-were left rather than dropping them silently. The pool worker never blocks the audio loop.
+were left rather than dropping them silently (an unfinished job is recorded in the call's RunBook and reported on the next status). The pool worker never blocks the audio loop.
 
 There is **no keyword** — delegation is a model decision steered by the instruction. Phrases
 that trigger it include "let Hermes check…", "ask Hermes", "look this up for me". Jobs needing
